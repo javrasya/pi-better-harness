@@ -230,6 +230,27 @@ describe('managed native UI boundary', () => {
       expect(frontend.host.ownsDurableTask('durable')).toBe(true);
       frontend.host.close();
     });
+    it('resolves a spawn after its follow-up observation while observations keep changing', async () => {
+      let registered: any, polls = 0;
+      // Every poll sees a change land while it is in flight, as a running task's progress does.
+      fixture.request.mockImplementation(async (_pi, _ctx, _key, tool) => {
+        if (tool !== '__background_poll') return { content: [{ type: 'text', text: 'accepted' }] };
+        polls++;
+        await new Promise(resolve => setTimeout(resolve, 1));
+        fixture.observe?.();
+        return { tasks: [{ id: 'durable', active: true }], legacyRows: [], deliveries: [] };
+      });
+      const frontend = createManagedBackgroundFrontend({ registerTool(tool: any) { registered = tool; } } as any);
+      const ctx = context(); frontend.host.start(ctx);
+      frontend.proxy.registerTool({ name: 'bg_task_spawn', parameters: {}, execute() {} } as any);
+      const outcome = await Promise.race([
+        registered.execute('call', {}, undefined, undefined, ctx).then(() => 'resolved'),
+        new Promise(resolve => setTimeout(() => resolve('still waiting'), 500)),
+      ]);
+      frontend.host.close();
+      expect(outcome).toBe('resolved');
+      expect(polls).toBeGreaterThanOrEqual(2);
+    });
     it.each([true, false])("revalidates a deferred health handoff before retry (still eligible=%s)", async stillEligible => {
         vi.useFakeTimers();
         const frontend = createManagedBackgroundFrontend({ registerTool() {} } as any);

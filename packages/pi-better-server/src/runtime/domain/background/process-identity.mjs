@@ -106,10 +106,15 @@ function readStartTimeWithoutPs(pid, env) {
         return undefined;
     }
 }
+// Set once ps is refused: a sandbox's refusal holds for the life of this process, so every later
+// read goes straight to the helper instead of spawning ps to be refused again.
+let psRefused = false;
 function readTokenUncached(pid, admission = false) {
     if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
         return undefined;
     const env = admission ? { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" } : process.env;
+    if (psRefused)
+        return readStartTimeWithoutPs(pid, env);
     try {
         const output = execFileSync(admission ? "/bin/ps" : "ps", ["-o", "lstart=", "-p", String(pid)], {
             env,
@@ -121,8 +126,10 @@ function readTokenUncached(pid, admission = false) {
     }
     catch (error) {
         // ps itself refused to start: a sandbox that denies setuid programs.
-        if (process.platform === "darwin" && error.code === "EPERM")
+        if (process.platform === "darwin" && error.code === "EPERM") {
+            psRefused = true;
             return readStartTimeWithoutPs(pid, env);
+        }
         return undefined;
     }
 }

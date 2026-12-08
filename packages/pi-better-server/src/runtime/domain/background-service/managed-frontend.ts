@@ -135,6 +135,9 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI) {
     };
     const host = {
         async reconcileNow() { await reconcile(); while (refresh) await refresh; },
+        // One observation that started after the call: the in-flight poll, then the follow-up it
+        // queued. Never waits for observations to stop changing, as a running task's keep coming.
+        async reconcileAfter() { await reconcile(); if (refresh) await refresh; },
         start(context: ExtensionContext, restore = true) {
             adoptContext(context); generation++; observing = false;
             if (restore) activate();
@@ -153,7 +156,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI) {
             return logs.get(key);
         },
         async stopDurableTask(origin: any, id: string) { if (!active(origin))
-            return; const result = await request('__background_stop', { id }); await host.reconcileNow(); return result; },
+            return; const result = await request('__background_stop', { id }); await host.reconcileAfter(); return result; },
         dismissDurableTask(origin: any, id: string) { if (!active(origin))
             return false; void request('__background_dismiss', { id }).then(() => reconcile()).catch(() => undefined); return false; },
     };
@@ -172,7 +175,7 @@ export function createManagedBackgroundFrontend(pi: ExtensionAPI) {
                             || definition.name === 'bg_task' && ['spawn', 'watch'].includes(params?.action);
                         const result = spawning ? await observeNavigatorLaunch(context, 'background-tasks', id, params?.name || 'Background task launch', launch) : await launch();
                         if (ctx === context && generation === capturedGeneration && adoptedScope === capturedScope) rememberOwnership(result.details?.backgroundOwnership, context);
-                        await host.reconcileNow().catch(() => undefined);
+                        await host.reconcileAfter().catch(() => undefined);
                         return result;
                     } });
             const value = Reflect.get(target, key);
