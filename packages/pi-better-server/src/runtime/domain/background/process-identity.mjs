@@ -1,5 +1,8 @@
-import { readFileSync } from "node:fs";
+import { chmodSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 /**
  * Process start-token reads.
  *
@@ -21,19 +24,105 @@ const TOKEN_MEMO_TTL_MS = 1_000;
 /** Bound on memo entries; the panel is small, but a long session is not. */
 const TOKEN_MEMO_MAX_ENTRIES = 512;
 const tokenMemo = new Map();
+// A macOS sandbox may refuse every setuid program, /bin/ps included (a crew session's Seatbelt
+// profile does). There the start time is read the way ps reads it, through proc_pidinfo, by a fixed
+// helper this process compiles once. It prints ps's own lstart format, so a token read either way
+// matches, and the sandbox still confines it to processes it may already inspect.
+// This is trusted implementation source, never interpolated with input.
+const START_TIME_SOURCE = String.raw `
+#include <libproc.h>
+#include <sys/proc_info.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+int main(int argc, char **argv) {
+    if (argc != 2 || !argv[1][0]) return 2;
+    for (const char *p = argv[1]; *p; p++) if (*p < '0' || *p > '9') return 2;
+    char *end; errno = 0;
+    long pid = strtol(argv[1], &end, 10);
+    if (errno || *end || pid <= 0 || pid > INT_MAX) return 2;
+    struct proc_bsdinfo info = {0};
+    if (proc_pidinfo((int)pid, PROC_PIDTBSDINFO, 0, &info, sizeof info) != sizeof info) return 1;
+    if (info.pbi_pid != (unsigned int)pid || !info.pbi_start_tvsec) return 1;
+    time_t seconds = (time_t)info.pbi_start_tvsec;
+    struct tm started; char stamp[64];
+    if (!localtime_r(&seconds, &started) || !strftime(stamp, sizeof stamp, "%a %b %e %H:%M:%S %Y", &started)) return 1;
+    printf("%s\n", stamp);
+    return 0;
+}
+`;
+let startTimeHelper;
+const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
+/** The compiled helper, built on first use; null where it cannot be built. */
+function startTimeHelperPath() {
+    if (startTimeHelper === undefined) {
+        startTimeHelper = null;
+        let directory;
+        try {
+            directory = realpathSync(mkdtempSync(join(tmpdir(), "pi-start-time-")));
+            chmodSync(directory, 0o700);
+            const source = join(directory, "start-time.c"), binary = join(directory, "start-time");
+            writeFileSync(source, START_TIME_SOURCE, { mode: 0o600, flag: "wx" });
+            // Fixed compiler, argv and a minimal env: no task input reaches the build. Its temporary
+            // files go to the private folder too: in a sandbox the per-user temp folder may be
+            // unresolvable and /tmp unwritable, and clang then cannot build at all.
+            execFileSync("/usr/bin/clang", ["-O2", "-o", binary, source], {
+                env: { PATH: "/usr/bin:/bin", HOME: directory, TMPDIR: directory, LC_ALL: "C" },
+                stdio: "ignore",
+                timeout: 30_000,
+            });
+            chmodSync(binary, 0o700);
+            startTimeHelper = { path: binary, digest: sha256(readFileSync(binary)) };
+            directory = undefined;
+        }
+        catch {
+            // No compiler: start tokens stay unavailable here, never read some broader way.
+        }
+        finally {
+            if (directory)
+                rmSync(directory, { recursive: true, force: true });
+        }
+    }
+    const helper = startTimeHelper;
+    if (!helper)
+        return undefined;
+    // Refuse a helper someone replaced since it was built.
+    const stat = lstatSync(helper.path, { throwIfNoEntry: false });
+    if (!stat?.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || sha256(readFileSync(helper.path)) !== helper.digest)
+        return undefined;
+    return helper.path;
+}
+function readStartTimeWithoutPs(pid, env) {
+    const helper = startTimeHelperPath();
+    if (!helper)
+        return undefined;
+    try {
+        return execFileSync(helper, [String(pid)], { env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 2_000 }).trim() || undefined;
+    }
+    catch {
+        return undefined;
+    }
+}
 function readTokenUncached(pid, admission = false) {
     if (!Number.isInteger(pid) || pid <= 0 || process.platform === "win32")
         return undefined;
+    const env = admission ? { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" } : process.env;
     try {
         const output = execFileSync(admission ? "/bin/ps" : "ps", ["-o", "lstart=", "-p", String(pid)], {
-            env: admission ? { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" } : process.env,
+            env,
             encoding: "utf8",
             stdio: ["ignore", "pipe", "ignore"],
             timeout: 2_000,
         }).trim();
         return output || undefined;
     }
-    catch {
+    catch (error) {
+        // ps itself refused to start: a sandbox that denies setuid programs.
+        if (process.platform === "darwin" && error.code === "EPERM")
+            return readStartTimeWithoutPs(pid, env);
         return undefined;
     }
 }

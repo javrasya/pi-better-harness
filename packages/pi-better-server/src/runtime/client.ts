@@ -1,7 +1,7 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, readFileSync } from "node:fs";
 import { connect } from "node:net";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { stageRuntime } from "../startup/install.ts";
@@ -68,6 +68,21 @@ const runLocal: RunRemote = (command, input, timeoutMs) => new Promise((resolve,
   child.stdin.end(input);
 });
 
+/**
+ * Where the pinned runtime is installed: the caller's `installRoot`, else `PI_RUNTIME_INSTALL_ROOT`,
+ * else `managed-runtime` under the agent root. The variable lets agent roots made for one session
+ * (a sandboxed session's, say) share one install instead of each downloading its own.
+ */
+export function runtimeInstallRoot(agentDir: string, installRoot?: string, env: NodeJS.ProcessEnv = process.env): string {
+  if (installRoot) return installRoot;
+  const shared = env.PI_RUNTIME_INSTALL_ROOT;
+  if (shared) {
+    if (!isAbsolute(shared)) throw new Error("PI_RUNTIME_INSTALL_ROOT must be an absolute path");
+    return shared;
+  }
+  return join(agentDir, "managed-runtime");
+}
+
 export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   options.signal?.throwIfAborted();
   const timeoutMs = options.timeoutMs ?? 15000;
@@ -91,7 +106,7 @@ export async function ensureRuntime(options: RuntimeOptions): Promise<any> {
   const recovered = await waitForRuntimeOwner(root.serverDir, query, timeoutMs, options.signal);
   if (recovered !== undefined) return recovered;
   let runtime;
-  try { runtime = await stageRuntime({ run: runLocal, artifact, installRoot: options.installRoot ?? join(root.agentDir, "managed-runtime"), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
+  try { runtime = await stageRuntime({ run: runLocal, artifact, installRoot: runtimeInstallRoot(root.agentDir, options.installRoot), signal: options.signal, onProgress: options.onProgress, offline: options.offline }); }
   catch (error) { throw new Error(`runtime-unavailable: ${String(error)}. Connect to the network to cache the pinned runtime, or repair the reported corrupt cache; no fallback manager was started.`); }
   options.signal?.throwIfAborted();
   const fd = openSync(join(root.serverDir, "daemon.log"), "a", 0o600);
