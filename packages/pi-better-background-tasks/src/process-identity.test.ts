@@ -1,12 +1,18 @@
 import { execFileSync, spawn } from "node:child_process";
+import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const SOURCE = fileURLToPath(new URL("./process-identity.ts", import.meta.url));
-// A sandbox that refuses only /bin/ps, as a crew session's (and any Seatbelt profile that denies
-// setuid programs) does; every other process-information call is left as the host allows it.
-const PS_REFUSED = '(version 1)(allow default)(deny process-exec (literal "/bin/ps"))';
+// The per-user temp folder confstr names (/var/folders/…/T), where a tool with no TMPDIR writes.
+const USER_TEMP = realpathSync(execFileSync("/usr/bin/getconf", ["DARWIN_USER_TEMP_DIR"], { encoding: "utf8" }).trim());
+// A sandbox like a crew session's: /bin/ps refused (as every setuid program), neither the user's
+// temp folder nor /tmp writable, and only the process's own TMPDIR, a folder under /tmp, writable.
+// A tool given no TMPDIR there has nowhere to write its temporary files.
+const psRefused = (own: string) =>
+    `(version 1)(allow default)(deny process-exec (literal "/bin/ps"))(deny file-write* (subpath ${JSON.stringify(USER_TEMP)}) (subpath "/private/tmp") (subpath "/private/var/tmp"))(allow file-write* (subpath ${JSON.stringify(own)}))`;
 
 /** Start a Node child under `sandbox-exec` that prints its pid and its own start tokens, then waits. */
 async function sandboxedTokens(): Promise<{ pid: number; admission?: string; fresh?: string; current?: string; end: () => void }> {
@@ -16,10 +22,12 @@ async function sandboxedTokens(): Promise<{ pid: number; admission?: string; fre
         "console.log(JSON.stringify({ pid: process.pid, blocked, admission: m.readAdmissionStartToken(process.pid), fresh: m.readProcessStartTokenFresh(process.pid), current: m.currentProcessStartToken() }));",
         "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));",
     ].join("\n");
-    const child = spawn("/usr/bin/sandbox-exec", ["-p", PS_REFUSED, process.execPath, "--import", "tsx", "--input-type=module", "-e", script], {
+    const own = realpathSync(mkdtempSync(join("/private/tmp", "pi-identity-test-")));
+    const child = spawn("/usr/bin/sandbox-exec", ["-p", psRefused(own), process.execPath, "--import", "tsx", "--input-type=module", "-e", script], {
         stdio: ["pipe", "pipe", "inherit"],
-        env: { ...process.env, TZ: "UTC0" },
+        env: { ...process.env, TZ: "UTC0", TMPDIR: own },
     });
+    child.once("exit", () => rmSync(own, { recursive: true, force: true }));
     const line = await new Promise<string>((resolve, reject) => {
         createInterface({ input: child.stdout }).once("line", resolve);
         child.once("exit", (code) => reject(new Error(`sandboxed child exited ${code} before printing`)));

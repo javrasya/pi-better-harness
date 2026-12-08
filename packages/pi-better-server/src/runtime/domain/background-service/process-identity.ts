@@ -77,9 +77,11 @@ function startTimeHelperPath(): string | undefined {
             chmodSync(directory, 0o700);
             const source = join(directory, "start-time.c"), binary = join(directory, "start-time");
             writeFileSync(source, START_TIME_SOURCE, { mode: 0o600, flag: "wx" });
-            // Fixed compiler, argv and a minimal env: no task input reaches the build.
+            // Fixed compiler, argv and a minimal env: no task input reaches the build. Its temporary
+            // files go to the private folder too: in a sandbox the per-user temp folder may be
+            // unresolvable and /tmp unwritable, and clang then cannot build at all.
             execFileSync("/usr/bin/clang", ["-O2", "-o", binary, source], {
-                env: { PATH: "/usr/bin:/bin", HOME: directory, LC_ALL: "C" },
+                env: { PATH: "/usr/bin:/bin", HOME: directory, TMPDIR: directory, LC_ALL: "C" },
                 stdio: "ignore",
                 timeout: 30_000,
             });
