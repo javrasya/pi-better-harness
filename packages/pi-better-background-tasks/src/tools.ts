@@ -752,7 +752,7 @@ async function durableAwareList(
 ): Promise<string> {
   const options = listOptions(params, origin);
   const history = backgroundListNeedsHistory(params);
-  const snapshot = origin && !unavailableSessionOrigins.has(origin) ? await backgroundObservation(pi, ctx, history, params.all === true,
+  const snapshot = process.platform !== 'win32' && origin && !unavailableSessionOrigins.has(origin) ? await backgroundObservation(pi, ctx, history, params.all === true,
     { limit: options.limit, statuses: options.statuses, cursor: options.cursor }) : undefined;
   if (snapshot && snapshot.status !== "ready") throw new Error(snapshot.reason ?? "Background activity is unverified");
   const index = snapshot?.backgroundIndex ?? (snapshot ? { records: snapshot.rows
@@ -894,6 +894,7 @@ async function durableStopText(pi: ExtensionAPI, id: string, ctx: ExtensionConte
   const host = getObservedWaitHost(pi);
   if (!host || !host.isDurableTask(id)) return undefined;
   try {
+    if (process.platform === 'win32' && !host.usesServerResults) requestId = undefined;
     const status = host.formatStatus(await host.stopForParent(ctx, id, requestId));
     return requestId ? `Cancellation request: ${requestId}\n${status}` : status;
   } catch (error) {

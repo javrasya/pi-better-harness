@@ -59,6 +59,11 @@ export function registerBackgroundTasksGoalProvider(pi: ExtensionAPI): void {
       scope: "session",
       activityVersion: 1,
       getActivity: async (ctx: ExtensionContext, options?: { cachedOnly?: boolean }) => {
+        if (process.platform === 'win32') {
+          const host = getObservedWaitHost(pi);
+          if (!host?.available || options?.cachedOnly) return { providerId: 'background-tasks', coverage: 'unverified', items: [], nextDeadline: null };
+          return collectBackgroundTaskGoalActivity(listMetas(), ctx, Date.now(), host.listDurableTasks(getGoalActivityOrigin(ctx)));
+        }
         const snapshot = await backgroundGoalObservation(pi, ctx, options?.cachedOnly);
         if (!snapshot && options?.cachedOnly) return { providerId: "background-tasks", coverage: "unverified", items: [], nextDeadline: null };
         if (snapshot.status !== "ready") throw new Error(snapshot.reason ?? "Background activity is unverified");

@@ -6,6 +6,9 @@ import { initializeNavigatorPanels } from "./shared-navigator-panels.ts";
 import { registerBackgroundTasksGoalProvider } from "./goal-provider.js";
 import { createBackgroundTasksNavigator } from "./navigator-provider.js";
 import { createManagedBackgroundFrontend } from "./managed-frontend.js";
+import { createObservedWaitHost, type ObservedWaitHost } from "./observed-waits.js";
+import { createBackgroundTaskRuntime } from "./runtime.js";
+import { getCallbackBatcher } from "./shared-callback-batcher.js";
 import { observeForegroundSandboxPolicy } from "./sandbox.js";
 import { registerTools } from "./tools.js";
 import { deliverBackgroundTasksPrompt } from "./prompt.js";
@@ -35,7 +38,7 @@ function inspectionKey(toolName: string, input: Record<string, unknown>): string
 const INSPECTION_LIMIT_REASON = "Background inspection limit reached (3 checks in 30 seconds). Repeated polling costs tokens and money. Do not retry through another tool or shell. Yield for the completion notification, or check less often if no notification is available. If an owned durable task has no pending wait, register wait_for_operations once before yielding.";
 const RUNNING_TASK_LIMIT_REASON = "Background inspection limit reached (3 checks in 30 seconds), and the runtime reports this task is still running. Repeated polling costs tokens and money. Do not retry through another tool or shell. Yield for its completion notification. If it has no pending wait, register wait_for_operations once before yielding.";
 
-function guardRepeatedInspection(pi: ExtensionAPI): void {
+function guardRepeatedInspection(pi: ExtensionAPI, local?: ObservedWaitHost): void {
   // A read takes its slot when it is called, so parallel calls count; a read that
   // ends in a tool error gives the slot back, since it showed the agent nothing.
   const reads = new Map<string, { time: number; callId?: string }[]>();
@@ -65,6 +68,10 @@ function guardRepeatedInspection(pi: ExtensionAPI): void {
         // When it cannot answer (for example a runtime older than this probe) or
         // cannot see the task, the task may be done and its one notification
         // already delivered, so a block would strand the agent.
+        if (local) {
+          const task = local.readDurableTask({ cwd: ctx.cwd, sessionId: ctx.sessionManager.getSessionId() }, input.id);
+          return task?.active ? { block: true, terminate: true, reason: RUNNING_TASK_LIMIT_REASON } : undefined;
+        }
         return requestBackgroundTool(pi, ctx, randomUUID(), "__background_is_terminal", { id: input.id, all: input.all === true })
           .then(result => result?.running === true ? { block: true, terminate: true, reason: RUNNING_TASK_LIMIT_REASON } : undefined, () => undefined);
       }
@@ -75,10 +82,25 @@ function guardRepeatedInspection(pi: ExtensionAPI): void {
 }
 
 export default function backgroundTasksExtension(pi: ExtensionAPI): void {
-  // The frontend owns native UI/delivery only. Mechanical tools run in the
-  // fixed server service. Register their native definitions before the first turn.
-  const {host: observedWaits, proxy, ui} = createManagedBackgroundFrontend(pi);
-  const navigator = createBackgroundTasksNavigator(undefined, ui);
+  // The managed installer and daemon require POSIX. On Windows the session
+  // owns observation of the detached supervisor, including durable callbacks.
+  const runtime = process.platform === 'win32' ? createBackgroundTaskRuntime() : undefined;
+  const managed = runtime ? undefined : createManagedBackgroundFrontend(pi);
+  const local: ObservedWaitHost | undefined = runtime ? createObservedWaitHost(pi, {
+    notifyParent(notification, delivery) {
+      getCallbackBatcher(pi).enqueue({
+        source: 'background-task', id: notification.taskId, label: notification.taskId,
+        status: notification.waitId ? `${notification.status}; wait ${notification.waitId} ready` : notification.status,
+        detailTool: 'bg_task_status', outcome: notification.outcome, callback: true,
+        getSuppressionReason: () => local?.isParentOriginActive(notification.origin, notification.branchId)
+          ? undefined : 'the originating session or branch is no longer active',
+        onDelivered: () => delivery.delivered(),
+        onSuppressed: reason => delivery.defer(reason ?? 'callback delivery was suppressed'),
+      });
+    },
+  }) : undefined;
+  const observedWaits = local ?? managed!.host;
+  const navigator = createBackgroundTasksNavigator(runtime, managed?.ui);
   initializeNavigatorPanels(pi);
   // Sections on a host that renders them; text only where it renders none.
   // Returning a prompt on modern pi would set forceSystemPrompt, and the request
@@ -91,6 +113,7 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   observeForegroundSandboxPolicy(pi);
   // Registered before registerTools(pi), so this runs before running tasks are resumed.
   pi.on("session_start", async (_event, ctx) => {
+    runtime?.resumeScheduledWork();
     registerBackgroundTasksGoalProvider(pi);
     navigator.ensureBackgroundTasksNavigator(ctx);
   });
@@ -101,13 +124,13 @@ export default function backgroundTasksExtension(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", async () => {
     closeBackgroundObservation(pi);
-    // /reload, session replacement, and quit load a fresh instance; stop this one's timers (#324).
+    runtime?.suspendScheduledWork();
     observedWaits.close();
     navigator.clearBackgroundTasksNavigatorSession();
   });
-  guardRepeatedInspection(pi);
+  guardRepeatedInspection(pi, local);
   // The standalone pi-background-tasks package owns this name in our Pi setup.
-  registerTools(proxy, undefined, navigator.refreshBackgroundTasksNavigator, { resumeLocal: false, statusAlias: false });
+  registerTools(managed?.proxy ?? pi, runtime, navigator.refreshBackgroundTasksNavigator, { resumeLocal: !!runtime, statusAlias: false });
   // Registered after registerTools so the callback batcher has its session
   // context before a reconciled delivery can enqueue a parent notification.
   pi.on("session_start", (event, ctx) => {
